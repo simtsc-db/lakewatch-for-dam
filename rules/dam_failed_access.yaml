@@ -1,0 +1,80 @@
+# DAM rule 4: someone repeatedly tries to open data they don't have permission for.
+catalog_name: '${catalog}'
+schema_name: '${dam_schema}'
+rule_name: dam_failed_access
+description: A user repeatedly tries to read data they are not allowed to see (denied queries and denied Unity Catalog data credentials).
+objective: Counts, per user and clock hour, queries in the dbx_query_history datasource that failed with a permission error
+  (PERMISSION_DENIED, INSUFFICIENT_PERMISSIONS, or TABLE_OR_VIEW_NOT_FOUND, which Unity Catalog returns for objects
+  the user cannot see) plus Unity Catalog getTable / temporary-credential requests denied with 401/403 in the dbx_audit
+  datasource. Fires when an hour has 2 or more; the signal is the same for every run over that hour, so Lakewatch
+  deduplicates it.
+severity: Medium
+category: Statistical
+fidelity: FIDELITY_MEDIUM
+mitre:
+- taxonomy: Enterprise
+  tactic: Discovery
+  technique_id: T1619
+  technique: Cloud Storage Object Discovery
+deduplication: DEDUPLICATION_DEFAULT
+deduplication_time_window: 24h
+schedule:
+  cron_expression: 0 5 * * * ?
+  enabled: true
+output:
+  summary: Repeated denied data access by {user_name} ({agency})
+  event_time_column: time
+  default_context: false
+  context:
+    alert_type: '{alert_type}'
+    user_name: '{user_name}'
+    agency: '{agency}'
+    workspace_id: '{workspace_id}'
+    object_name: '{object_name}'
+    evidence: '{evidence}'
+timerange:
+  extend_lookback: 3h
+annotations:
+  dam.rule: failed_access
+batch:
+  warehouse_id: '${warehouse_id}'
+  sql:
+    query: |
+      WITH denials AS (
+        SELECT q.start_time AS time, q.executed_by AS user_name, q.workspace_id,
+               CAST(NULL AS STRING) AS object_name,
+               substr(regexp_replace(q.error_message, '\\s+', ' '), 1, 160) AS detail
+        FROM ${catalog}.${datasources_schema}.dbx_query_history q
+        WHERE q.start_time >= TIMERANGE_NOW() - INTERVAL 6 HOURS AND q.start_time < TIMERANGE_NOW()
+          AND q.execution_status = 'FAILED'
+          AND q.executed_by LIKE '%@%'
+          AND q.error_message RLIKE 'PERMISSION_DENIED|INSUFFICIENT_PERMISSIONS|TABLE_OR_VIEW_NOT_FOUND|UNAUTHORIZED_ACCESS'
+        UNION ALL
+        SELECT e.event_time, e.user_email, e.workspace_id,
+               lower(coalesce(get_json_object(e.request_params, '$.full_name_arg'),
+                              get_json_object(e.request_params, '$.table_full_name'))),
+               substr(concat(e.action_name, ': ', coalesce(e.response_error_message, CAST(e.response_status_code AS STRING))), 1, 160)
+        FROM ${catalog}.${datasources_schema}.dbx_audit e
+        WHERE e.event_time >= TIMERANGE_NOW() - INTERVAL 6 HOURS AND e.event_time < TIMERANGE_NOW()
+          AND e.service_name = 'unityCatalog'
+          AND e.action_name IN ('getTable', 'generateTemporaryTableCredential', 'generateTemporaryVolumeCredential',
+                                'generateTemporaryPathCredential')
+          AND e.response_status_code IN (401, 403)
+          AND e.user_email LIKE '%@%'
+      ),
+      hourly AS (
+        SELECT d.user_name, d.workspace_id, a.agency, date_trunc('HOUR', d.time) AS hr,
+               min(d.time) AS first_denial, max(d.time) AS last_denial, count(*) AS denials,
+               min_by(d.detail, d.time) AS first_detail,
+               min_by(d.object_name, d.time) FILTER (WHERE d.object_name IS NOT NULL) AS first_object
+        FROM denials d
+        JOIN ${catalog}.${enrichments_schema}.agencies a ON a.workspace_id = d.workspace_id
+        GROUP BY ALL
+      )
+      -- Fires when a user has 2 or more denied data accesses in one clock hour.
+      SELECT first_denial AS time, 'FAILED_ACCESS' AS alert_type, user_name, agency, workspace_id,
+             first_object AS object_name,
+             concat('2 or more denied actions in the hour from ', date_format(hr, 'yyyy-MM-dd HH:00'),
+                    ' UTC; first: ', first_detail) AS evidence
+      FROM hourly
+      WHERE IN_TIMERANGE(last_denial) AND denials >= 2

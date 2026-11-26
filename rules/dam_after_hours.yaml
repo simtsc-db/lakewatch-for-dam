@@ -1,0 +1,69 @@
+# DAM rule 1: sensitive data read outside the agency's business hours.
+catalog_name: '${catalog}'
+schema_name: '${dam_schema}'
+rule_name: dam_after_hours
+description: Sensitive data (tagged ${sensitive_tag_key} = ${sensitive_tag_value}) is read between 20:00 and 07:00 in the agency's local
+  time zone. One signal per user, table and local hour.
+objective: Fires for the first read per user, table and local hour of a sensitive table between 20:00 and 07:00 local time
+  (timezone from the agencies enrichment). Reads come from the dbx_table_lineage datasource.
+severity: High
+category: Behavioral
+fidelity: FIDELITY_MEDIUM
+mitre:
+- taxonomy: Enterprise
+  tactic: Collection
+  technique_id: T1213
+  technique: Data from Information Repositories
+deduplication: DEDUPLICATION_DEFAULT
+deduplication_time_window: 24h
+schedule:
+  cron_expression: 0 5 * * * ?
+  enabled: true
+output:
+  summary: After-hours access to {object_name} by {user_name} ({agency})
+  event_time_column: time
+  default_context: false
+  context:
+    alert_type: '{alert_type}'
+    user_name: '{user_name}'
+    agency: '{agency}'
+    workspace_id: '{workspace_id}'
+    object_name: '{object_name}'
+    evidence: '{evidence}'
+timerange:
+  # table_lineage can arrive well over an hour late; dedup collapses the overlapping runs.
+  extend_lookback: 3h
+annotations:
+  dam.rule: after_hours
+batch:
+  warehouse_id: '${warehouse_id}'
+  sql:
+    query: |
+      WITH sensitive_tables AS (
+        -- Tables labelled ${sensitive_tag_key} = ${sensitive_tag_value} (table tag or any column tag). Lakewatch cannot
+        -- ingest information_schema as a datasource, so the tags are read directly.
+        SELECT lower(concat_ws('.', catalog_name, schema_name, table_name)) AS table_full_name
+        FROM system.information_schema.table_tags
+        WHERE tag_name = '${sensitive_tag_key}' AND tag_value = '${sensitive_tag_value}'
+        UNION
+        SELECT lower(concat_ws('.', catalog_name, schema_name, table_name))
+        FROM system.information_schema.column_tags
+        WHERE tag_name = '${sensitive_tag_key}' AND tag_value = '${sensitive_tag_value}'
+      ),
+      reads AS (
+        SELECT l.event_time AS time, l.created_by AS user_name, l.workspace_id, a.agency, a.timezone,
+               lower(l.source_table_full_name) AS object_name,
+               from_utc_timestamp(l.event_time, a.timezone) AS local_time
+        FROM ${catalog}.${datasources_schema}.dbx_table_lineage l
+        JOIN ${catalog}.${enrichments_schema}.agencies a ON a.workspace_id = l.workspace_id
+        JOIN sensitive_tables s ON s.table_full_name = lower(l.source_table_full_name)
+        WHERE IN_TIMERANGE(l.event_time)
+          AND l.created_by LIKE '%@%'
+      )
+      -- One signal per user, table and local hour between 20:00 and 07:00: the first read of that hour.
+      SELECT min(time) AS time, 'AFTER_HOURS' AS alert_type, user_name, agency, workspace_id, object_name,
+             concat('first access at ', date_format(min(local_time), 'yyyy-MM-dd HH:mm'), ' ', timezone,
+                    ' (local hour ', date_format(min(local_time), 'HH'), ':00)') AS evidence
+      FROM reads
+      WHERE hour(local_time) >= 20 OR hour(local_time) < 7
+      GROUP BY user_name, agency, workspace_id, object_name, timezone, date_trunc('HOUR', local_time)

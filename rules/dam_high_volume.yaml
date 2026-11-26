@@ -1,0 +1,70 @@
+# DAM rule 2: a user runs far more queries in an hour than they normally do.
+catalog_name: '${catalog}'
+schema_name: '${dam_schema}'
+rule_name: dam_high_volume
+description: A user runs far more SQL queries in one hour than their own baseline (average per active hour over the previous
+  30 days).
+objective: For each user and clock hour in the dbx_query_history datasource, fires when the hour's query count reaches the
+  larger of 50 and 5 x the user's average queries per active hour over the 30 days before that day. The signal is
+  the same for every run over that hour, so Lakewatch deduplicates it.
+severity: Medium
+category: Statistical
+fidelity: FIDELITY_INVESTIGATIVE
+mitre:
+- taxonomy: Enterprise
+  tactic: Collection
+  technique_id: T1213
+  technique: Data from Information Repositories
+deduplication: DEDUPLICATION_DEFAULT
+deduplication_time_window: 24h
+schedule:
+  cron_expression: 0 5 * * * ?
+  enabled: true
+output:
+  summary: High query volume by {user_name} ({agency})
+  event_time_column: time
+  default_context: false
+  context:
+    alert_type: '{alert_type}'
+    user_name: '{user_name}'
+    agency: '{agency}'
+    workspace_id: '{workspace_id}'
+    object_name: '{object_name}'
+    evidence: '{evidence}'
+timerange:
+  extend_lookback: 3h
+annotations:
+  dam.rule: high_volume
+batch:
+  warehouse_id: '${warehouse_id}'
+  sql:
+    query: |
+      WITH hourly AS (
+        SELECT q.executed_by AS user_name, q.workspace_id, a.agency, date_trunc('HOUR', q.start_time) AS hr,
+               count(*) AS queries, max(q.start_time) AS last_query
+        FROM ${catalog}.${datasources_schema}.dbx_query_history q
+        JOIN ${catalog}.${enrichments_schema}.agencies a ON a.workspace_id = q.workspace_id
+        WHERE q.start_time >= date_trunc('DAY', TIMERANGE_NOW() - INTERVAL 6 HOURS) - INTERVAL 30 DAYS
+          AND q.start_time < TIMERANGE_NOW()
+          AND q.executed_by LIKE '%@%'
+        GROUP BY ALL
+      ),
+      -- Baseline: average queries per active hour over the 30 days before the hour's day, so every run
+      -- computes the same threshold for an hour.
+      scored AS (
+        SELECT h.*, coalesce(avg(b.queries), 0) AS baseline, count(b.hr) AS active_hours
+        FROM hourly h
+        LEFT JOIN hourly b
+          ON b.user_name = h.user_name AND b.workspace_id = h.workspace_id
+         AND b.hr >= date_trunc('DAY', h.hr) - INTERVAL 30 DAYS AND b.hr < date_trunc('DAY', h.hr)
+        WHERE h.hr >= TIMERANGE_NOW() - INTERVAL 6 HOURS
+        GROUP BY ALL
+      )
+      -- Fires when an hour reaches 50 queries and 5x the user's baseline.
+      SELECT hr AS time, 'HIGH_VOLUME' AS alert_type, user_name, agency, workspace_id,
+             CAST(NULL AS STRING) AS object_name,
+             concat('at least ', greatest(50, CAST(floor(baseline * 5) AS INT) + 1), ' queries in the hour from ',
+                    date_format(hr, 'yyyy-MM-dd HH:00'), ' UTC vs baseline ', round(baseline, 1),
+                    ' per active hour (', active_hours, ' active hours)') AS evidence
+      FROM scored
+      WHERE IN_TIMERANGE(last_query) AND queries >= greatest(50, CAST(floor(baseline * 5) AS INT) + 1)

@@ -1,0 +1,28 @@
+description: Databricks system.access.table_lineage rows for the monitored agency workspaces (via ${catalog}.${datasources_schema}.table_lineage_src).
+fields:
+  - name: record_id
+    type: STRING
+  - name: workspace_id
+    type: STRING
+  - name: event_time
+    type: TIMESTAMP
+  - name: event_date
+    type: DATE
+  - name: created_by
+    type: STRING
+    observables: [email, username]
+  - name: entity_type
+    type: STRING
+  - name: statement_id
+    type: STRING
+  - name: source_table_full_name
+    type: STRING
+  - name: source_type
+    type: STRING
+  - name: target_table_full_name
+    type: STRING
+  - name: target_type
+    type: STRING
+time:
+  coalesce:
+    - path: event_time

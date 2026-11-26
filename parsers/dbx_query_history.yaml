@@ -1,0 +1,34 @@
+description: Databricks system.query.history rows for the monitored agency workspaces (via ${catalog}.${datasources_schema}.query_history_src).
+fields:
+  - name: statement_id
+    type: STRING
+  - name: workspace_id
+    type: STRING
+  - name: start_time
+    type: TIMESTAMP
+  - name: end_time
+    type: TIMESTAMP
+  - name: executed_by
+    type: STRING
+    observables: [email, username]
+  - name: executed_as
+    type: STRING
+  - name: execution_status
+    type: STRING
+  - name: statement_type
+    type: STRING
+  - name: client_application
+    type: STRING
+  - name: error_message
+    type: STRING
+  - name: statement_text
+    type: STRING
+  - name: total_duration_ms
+    type: BIGINT
+  - name: read_rows
+    type: BIGINT
+  - name: produced_rows
+    type: BIGINT
+time:
+  coalesce:
+    - path: start_time
