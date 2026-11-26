@@ -62,9 +62,8 @@ Everything environment-specific lives in `terraform.tfvars` (gitignored); start 
 | `rule_cron` | `null` (per-rule YAML) | Force one schedule on every rule |
 
 Rule and parser YAML files are Terraform templates (`${catalog}`, `${datasources_schema}`, `${sensitive_tag_key}`,
-...), rendered with `templatefile()`. The helper scripts read the same `terraform.tfvars` through
-[`dam_config.py`](dam_config.py); environment variables (`DATABRICKS_CONFIG_PROFILE`, `DAM_WAREHOUSE_ID`,
-`DAM_CATALOG`, `DAM_DEMO_SCHEMA`) override it.
+...), rendered with `templatefile()`. The notebooks fill the same placeholders from their widgets, whose
+defaults match `variables.tf`; set them to your `terraform.tfvars` values.
 
 Thresholds (50 queries, 5 lookups, 30 days, ...) are literals in the rule SQL. Move them to Lakewatch rule
 parameters (`{{parameter}}`) where your workspace has that feature.
@@ -80,8 +79,10 @@ parameters (`{{parameter}}`) where your workspace has that feature.
 | `datasources.tf` | Parsers, datasources, agency enrichment |
 | `rules.tf`, `config.tf`, `templating.tf` | Rules; catalog alert config (alert export goes here); template variables |
 | `lakewatch_ensure.py` | Creates what the Terraform provider has no resource for yet: parsers, enrichments, folders |
-| `test_rule.py` | Dry-runs a rule's SQL for one window (`IN_TIMERANGE` replaced by literals) |
-| `demo_activity.py`, `sql/02_poc_data.sql`, `run_sql.py` | Synthetic demo data and activity; see [`RUNBOOK.md`](RUNBOOK.md) |
+| `notebooks/01_setup_demo_data` | Creates the synthetic sensitive tables from `sql/02_poc_data.sql` |
+| `notebooks/02_demo_activity` | Generates activity for one rule at a time; see [`RUNBOOK.md`](RUNBOOK.md) |
+| `notebooks/03_test_rule` | Dry-runs rules' SQL for one window (`IN_TIMERANGE` replaced by literals) |
+| `notebooks/config` | Shared widgets and helpers, included with `%run ./config` |
 
 ## Deploy
 
@@ -93,15 +94,18 @@ Prerequisites:
   metastore's region.
 - A service principal in the workspace. The deployer needs the **Service principal: User** role on it; give it
   `USE CATALOG` on the Lakewatch catalog and `BROWSE` on the monitored catalogs so rules can see the tags.
-- Python 3.10+ with PyYAML (for `test_rule.py`).
+- Python 3 (Terraform runs `lakewatch_ensure.py` during `plan`).
 
 ```bash
 cp terraform.tfvars.example terraform.tfvars   # and edit
 ./tf init
 ./tf plan
 ./tf apply
-python3 run_sql.py sql/02_poc_data.sql         # optional: synthetic sensitive tables for testing
 ```
+
+Terraform is the only part that runs locally. For the demo data, activity and rule dry runs, add this repository
+to the workspace as a **Git folder** and use the notebooks in `notebooks/` on serverless compute. They send their
+SQL to the SQL warehouse as you, so the activity lands in `system.query.history` like any SQL editor query.
 
 `lakewatch_ensure.py` runs as Terraform `external` data sources, which are read during `plan`, so a plan can
 already create a missing parser, a new parser version or the enrichment. Parsers, the enrichment and folders are not
