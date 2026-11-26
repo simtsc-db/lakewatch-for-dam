@@ -1,0 +1,20 @@
+# Environment-specific: copy terraform.tfvars.example
+terraform.tfvars
+*.auto.tfvars
+
+# Terraform state and working files
+state/
+*.tfstate
+*.tfstate.*
+.terraform/
+crash.log
+
+# Content Library rules are Databricks-published content: import them in your own workspace
+rules/content/*.yaml
+
+# Local material (screenshots, decks)
+assets/
+
+__pycache__/
+*.py[oc]
+.DS_Store
