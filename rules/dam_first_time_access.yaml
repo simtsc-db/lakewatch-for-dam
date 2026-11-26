@@ -1,0 +1,75 @@
+# DAM rule 5: a user suddenly opens several sensitive tables they have never used before.
+catalog_name: '${catalog}'
+schema_name: '${dam_schema}'
+rule_name: dam_first_time_access
+description: A user reads 2 or more sensitive tables on one day that they had not read in the previous 90 days.
+objective: From the dbx_table_lineage datasource, finds each user's first read of each sensitive table in the last 90 days
+  and fires when 2 or more of those first reads fall on the same local day. The baseline is only as long as the
+  workspace's lineage history.
+severity: High
+category: Behavioral
+fidelity: FIDELITY_MEDIUM
+mitre:
+- taxonomy: Enterprise
+  tactic: Collection
+  technique_id: T1213
+  technique: Data from Information Repositories
+deduplication: DEDUPLICATION_DEFAULT
+deduplication_time_window: 24h
+schedule:
+  cron_expression: 0 5 * * * ?
+  enabled: true
+output:
+  summary: First-time access to sensitive tables by {user_name} ({agency})
+  event_time_column: time
+  default_context: false
+  context:
+    alert_type: '{alert_type}'
+    user_name: '{user_name}'
+    agency: '{agency}'
+    workspace_id: '{workspace_id}'
+    object_name: '{object_name}'
+    evidence: '{evidence}'
+timerange:
+  extend_lookback: 3h
+annotations:
+  dam.rule: first_time_access
+batch:
+  warehouse_id: '${warehouse_id}'
+  sql:
+    query: |
+      WITH sensitive_tables AS (
+        -- Tables labelled ${sensitive_tag_key} = ${sensitive_tag_value} (table tag or any column tag). Lakewatch cannot
+        -- ingest information_schema as a datasource, so the tags are read directly.
+        SELECT lower(concat_ws('.', catalog_name, schema_name, table_name)) AS table_full_name
+        FROM system.information_schema.table_tags
+        WHERE tag_name = '${sensitive_tag_key}' AND tag_value = '${sensitive_tag_value}'
+        UNION
+        SELECT lower(concat_ws('.', catalog_name, schema_name, table_name))
+        FROM system.information_schema.column_tags
+        WHERE tag_name = '${sensitive_tag_key}' AND tag_value = '${sensitive_tag_value}'
+      ),
+      firsts AS (
+        -- Each user's first read of each sensitive table in the last 90 days.
+        SELECT l.created_by AS user_name, l.workspace_id, a.agency, a.timezone, s.table_full_name AS object_name,
+               min(l.event_time) AS first_read
+        FROM ${catalog}.${datasources_schema}.dbx_table_lineage l
+        JOIN ${catalog}.${enrichments_schema}.agencies a ON a.workspace_id = l.workspace_id
+        JOIN sensitive_tables s ON s.table_full_name = lower(l.source_table_full_name)
+        WHERE l.event_time >= TIMERANGE_NOW() - INTERVAL 91 DAYS AND l.event_time < TIMERANGE_NOW()
+          AND l.created_by LIKE '%@%'
+        GROUP BY ALL
+      ),
+      daily AS (
+        SELECT user_name, workspace_id, agency, date(from_utc_timestamp(first_read, timezone)) AS local_day,
+               count(*) AS new_tables, max(first_read) AS last_first_read,
+               array_sort(collect_list(struct(first_read, object_name))) AS reads
+        FROM firsts GROUP BY ALL
+      )
+      -- Fires when a user reads 2 or more sensitive tables for the first time on one local day.
+      SELECT reads[1].first_read AS time, 'FIRST_TIME_ACCESS' AS alert_type, user_name, agency, workspace_id,
+             reads[1].object_name AS object_name,
+             concat('2 or more sensitive tables read for the first time on ', local_day, ', starting with ',
+                    reads[0].object_name, ', ', reads[1].object_name) AS evidence
+      FROM daily
+      WHERE IN_TIMERANGE(last_first_read) AND new_tables >= 2

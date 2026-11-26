@@ -1,0 +1,31 @@
+# Copy to terraform.tfvars (gitignored) and fill in.
+
+profile      = "my-workspace"      # Databricks CLI profile of the Lakewatch workspace
+workspace_id = "1234567890123456"  # Lakewatch workspace ID (the ?o= value in the workspace URL)
+warehouse_id = "abcdef0123456789"  # SQL warehouse for rules, views and the enrichment
+run_as_sp    = "00000000-0000-0000-0000-000000000000" # application ID of the run-as service principal
+
+# Monitored workspaces. Only these are ingested; timezone drives the after-hours rule.
+agencies = [
+  {
+    workspace_id = "1234567890123456"
+    agency       = "Agency A"
+    timezone     = "Asia/Singapore"
+    admin_emails = ["security-team@example.com"]
+  },
+]
+
+# Optional overrides (defaults shown).
+# catalog = "lakewatch"
+# schemas = {
+#   dam         = "dam"
+#   content     = "rules"
+#   datasources = "datasources"
+#   enrichments = "enrichments"
+# }
+# sensitive_tag = {
+#   key   = "dam_classification"
+#   value = "sensitive_high"
+# }
+# datasource_cron = "0 */15 * * * ?"
+# rule_cron       = null   # e.g. "0 5 * * * ?" to force one schedule on every rule

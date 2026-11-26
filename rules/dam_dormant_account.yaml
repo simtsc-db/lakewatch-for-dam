@@ -1,0 +1,64 @@
+# DAM rule 6: an account becomes active again after weeks of no use.
+catalog_name: '${catalog}'
+schema_name: '${dam_schema}'
+rule_name: dam_dormant_account
+description: An account becomes active again after at least 30 days without any activity.
+objective: For each user active in the run's window in the dbx_audit datasource, compares the first event of the window with
+  the user's previous event in the last 120 days and fires when the gap is at least 30 days. Users with no earlier
+  activity in 120 days are new, not dormant, and do not fire.
+severity: Medium
+category: Behavioral
+fidelity: FIDELITY_MEDIUM
+mitre:
+- taxonomy: Enterprise
+  tactic: Initial Access
+  technique_id: T1078
+  technique: Valid Accounts
+deduplication: DEDUPLICATION_DEFAULT
+deduplication_time_window: 24h
+schedule:
+  cron_expression: 0 5 * * * ?
+  enabled: true
+output:
+  summary: Dormant account {user_name} active again ({agency})
+  event_time_column: time
+  default_context: false
+  context:
+    alert_type: '{alert_type}'
+    user_name: '{user_name}'
+    agency: '{agency}'
+    workspace_id: '{workspace_id}'
+    object_name: '{object_name}'
+    evidence: '{evidence}'
+timerange:
+  extend_lookback: 3h
+annotations:
+  dam.rule: dormant_account
+batch:
+  warehouse_id: '${warehouse_id}'
+  sql:
+    query: |
+      WITH act AS (
+        SELECT e.user_email AS user_name, e.workspace_id, a.agency, e.event_time, e.action_name
+        FROM ${catalog}.${datasources_schema}.dbx_audit e
+        JOIN ${catalog}.${enrichments_schema}.agencies a ON a.workspace_id = e.workspace_id
+        WHERE e.event_time >= TIMERANGE_NOW() - INTERVAL 120 DAYS AND e.event_time < TIMERANGE_NOW()
+          AND e.user_email LIKE '%@%'
+      ),
+      returned AS (
+        SELECT user_name, workspace_id, agency, min_by(action_name, event_time) AS action_name, min(event_time) AS t1
+        FROM act WHERE IN_TIMERANGE(event_time) GROUP BY user_name, workspace_id, agency
+      ),
+      previous AS (
+        SELECT r.*, max(p.event_time) AS prev_time
+        FROM returned r
+        LEFT JOIN act p ON p.user_name = r.user_name AND p.workspace_id = r.workspace_id AND p.event_time < r.t1
+        GROUP BY ALL
+      )
+      -- Fires when the previous activity (within 120 days) is at least 30 days old.
+      SELECT t1 AS time, 'DORMANT_ACCOUNT' AS alert_type, user_name, agency, workspace_id,
+             CAST(NULL AS STRING) AS object_name,
+             concat('first activity (', action_name, ') after ', round(timestampdiff(HOUR, prev_time, t1) / 24.0, 1),
+                    ' days; previous activity ', date_format(prev_time, 'yyyy-MM-dd HH:mm'), ' UTC') AS evidence
+      FROM previous
+      WHERE prev_time IS NOT NULL AND prev_time <= t1 - INTERVAL 30 DAYS

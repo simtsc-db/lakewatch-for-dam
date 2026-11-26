@@ -1,0 +1,76 @@
+# DAM rule 7: a user connects from a network they have never used before.
+catalog_name: '${catalog}'
+schema_name: '${dam_schema}'
+rule_name: dam_unusual_location
+description: A user signs in from a public network (/24 for IPv4, /48 for IPv6) they have not used in the previous 30 days.
+objective: From sign-in events in the dbx_audit datasource (service accounts, login and token actions), fires for the first
+  sign-in from a network the user has not used in 30 days, for users with at least 7 active days in that period.
+  Private, loopback and carrier-grade NAT addresses are ignored.
+severity: Medium
+category: Behavioral
+fidelity: FIDELITY_INVESTIGATIVE
+mitre:
+- taxonomy: Enterprise
+  tactic: Initial Access
+  technique_id: T1078
+  technique: Valid Accounts
+deduplication: DEDUPLICATION_DEFAULT
+deduplication_time_window: 24h
+schedule:
+  cron_expression: 0 5 * * * ?
+  enabled: true
+output:
+  summary: Sign-in from a new network by {user_name} ({agency})
+  event_time_column: time
+  default_context: false
+  context:
+    alert_type: '{alert_type}'
+    user_name: '{user_name}'
+    agency: '{agency}'
+    workspace_id: '{workspace_id}'
+    object_name: '{object_name}'
+    evidence: '{evidence}'
+timerange:
+  extend_lookback: 3h
+annotations:
+  dam.rule: unusual_location
+batch:
+  warehouse_id: '${warehouse_id}'
+  sql:
+    query: |
+      WITH logins AS (
+        SELECT e.event_time, e.user_email AS user_name, e.workspace_id, a.agency, e.source_ip_address AS ip,
+               e.action_name,
+               CASE WHEN e.source_ip_address RLIKE '^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$'
+                      THEN concat(substring_index(e.source_ip_address, '.', 3), '.0/24')
+                    WHEN contains(e.source_ip_address, ':')
+                      THEN concat(array_join(slice(split(lower(e.source_ip_address), ':'), 1, 3), ':'), '::/48')
+               END AS network
+        FROM ${catalog}.${datasources_schema}.dbx_audit e
+        JOIN ${catalog}.${enrichments_schema}.agencies a ON a.workspace_id = e.workspace_id
+        WHERE e.event_time >= TIMERANGE_NOW() - INTERVAL 31 DAYS AND e.event_time < TIMERANGE_NOW()
+          AND e.service_name = 'accounts'
+          AND e.action_name RLIKE '(?i)login|tokenauthorization'
+          AND e.user_email LIKE '%@%'
+          AND e.source_ip_address IS NOT NULL
+          AND NOT e.source_ip_address RLIKE '^(10\\.|127\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\\.|::1$|f[cd]|fe80)'
+      ),
+      firsts AS (
+        SELECT user_name, workspace_id, agency, network, min(event_time) AS first_seen,
+               min_by(ip, event_time) AS ip, min_by(action_name, event_time) AS action_name
+        FROM logins GROUP BY ALL
+      ),
+      history AS (
+        SELECT f.user_name, f.workspace_id, f.network, count(DISTINCT date(l.event_time)) AS active_days
+        FROM firsts f
+        JOIN logins l ON l.user_name = f.user_name AND l.workspace_id = f.workspace_id AND l.event_time < f.first_seen
+        GROUP BY ALL
+      )
+      -- Fires on a sign-in from a network not seen in 30 days, for users with at least 7 active days of history.
+      SELECT f.first_seen AS time, 'UNUSUAL_IP' AS alert_type, f.user_name, f.agency, f.workspace_id,
+             CAST(NULL AS STRING) AS object_name,
+             concat(f.action_name, ' from ', f.ip, ' (new network ', f.network, '; ', h.active_days,
+                    ' active days on known networks)') AS evidence
+      FROM firsts f
+      JOIN history h ON h.user_name = f.user_name AND h.workspace_id = f.workspace_id AND h.network = f.network
+      WHERE IN_TIMERANGE(f.first_seen) AND h.active_days >= 7

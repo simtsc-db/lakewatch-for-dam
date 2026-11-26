@@ -1,0 +1,91 @@
+# DAM rule 8: sensitive data is downloaded off the platform.
+catalog_name: '${catalog}'
+schema_name: '${dam_schema}'
+rule_name: dam_data_export
+description: A user who recently read sensitive data downloads or exports data off the platform, or anyone opens a new path out
+  of the platform (external location, Delta Sharing).
+objective: Fires for each download or export action in the dbx_audit datasource (query and notebook result downloads, workspace
+  exports, file and model artifact downloads) by a user who read a sensitive table in the previous 24 hours, listing
+  those tables. Creating an external location, or creating or changing a share or recipient, fires regardless of
+  prior reads.
+severity: High
+category: Behavioral
+fidelity: FIDELITY_MEDIUM
+mitre:
+- taxonomy: Enterprise
+  tactic: Exfiltration
+  technique_id: T1567
+  technique: Exfiltration Over Web Service
+deduplication: DEDUPLICATION_DEFAULT
+deduplication_time_window: 24h
+schedule:
+  cron_expression: 0 5 * * * ?
+  enabled: true
+output:
+  summary: Data export by {user_name} ({agency})
+  event_time_column: time
+  default_context: false
+  context:
+    alert_type: '{alert_type}'
+    user_name: '{user_name}'
+    agency: '{agency}'
+    workspace_id: '{workspace_id}'
+    object_name: '{object_name}'
+    evidence: '{evidence}'
+timerange:
+  extend_lookback: 3h
+annotations:
+  dam.rule: data_export
+batch:
+  warehouse_id: '${warehouse_id}'
+  sql:
+    query: |
+      WITH sensitive_tables AS (
+        -- Tables labelled ${sensitive_tag_key} = ${sensitive_tag_value} (table tag or any column tag). Lakewatch cannot
+        -- ingest information_schema as a datasource, so the tags are read directly.
+        SELECT lower(concat_ws('.', catalog_name, schema_name, table_name)) AS table_full_name
+        FROM system.information_schema.table_tags
+        WHERE tag_name = '${sensitive_tag_key}' AND tag_value = '${sensitive_tag_value}'
+        UNION
+        SELECT lower(concat_ws('.', catalog_name, schema_name, table_name))
+        FROM system.information_schema.column_tags
+        WHERE tag_name = '${sensitive_tag_key}' AND tag_value = '${sensitive_tag_value}'
+      ),
+      exports AS (
+        SELECT e.event_time AS time, e.user_email AS user_name, e.workspace_id, a.agency, e.action_name,
+               e.action_name IN ('createExternalLocation', 'createShare', 'updateShare', 'createRecipient',
+                                 'updateSharePermissions') AS always_alert,
+               coalesce(get_json_object(e.request_params, '$.notebookFullPath'), get_json_object(e.request_params, '$.path'),
+                        get_json_object(e.request_params, '$.name'), get_json_object(e.request_params, '$.queryId'),
+                        '') AS target
+        FROM ${catalog}.${datasources_schema}.dbx_audit e
+        JOIN ${catalog}.${enrichments_schema}.agencies a ON a.workspace_id = e.workspace_id
+        WHERE IN_TIMERANGE(e.event_time)
+          AND e.action_name IN ('downloadQueryResult', 'downloadPreviewResults', 'downloadLargeResults',
+                                'workspaceExport', 'filesGet', 'getModelVersionDownloadUri',
+                                'getModelVersionSignedDownloadUri', 'createExternalLocation', 'createShare',
+                                'updateShare', 'createRecipient', 'updateSharePermissions')
+          AND e.user_email LIKE '%@%'
+          AND coalesce(e.response_status_code, 200) < 400
+      ),
+      sensitive_reads AS (
+        SELECT l.created_by AS user_name, l.workspace_id, l.event_time, s.table_full_name
+        FROM ${catalog}.${datasources_schema}.dbx_table_lineage l
+        JOIN sensitive_tables s ON s.table_full_name = lower(l.source_table_full_name)
+        WHERE l.event_time >= TIMERANGE_NOW() - INTERVAL 29 HOURS AND l.event_time < TIMERANGE_NOW()
+      ),
+      -- An export counts when the same user read sensitive data in the 24 hours before it.
+      linked AS (
+        SELECT x.time, x.user_name, x.workspace_id, x.agency, x.action_name, x.always_alert, x.target,
+               array_join(array_sort(collect_set(r.table_full_name)), ', ') AS tables
+        FROM exports x
+        LEFT JOIN sensitive_reads r
+          ON r.user_name = x.user_name AND r.workspace_id = x.workspace_id
+         AND r.event_time <= x.time AND r.event_time >= x.time - INTERVAL 24 HOURS
+        GROUP BY ALL
+      )
+      SELECT time, 'DATA_EXPORT' AS alert_type, user_name, agency, workspace_id, nullif(tables, '') AS object_name,
+             concat(action_name, CASE WHEN target <> '' THEN concat(' ', target) ELSE '' END,
+                    CASE WHEN tables <> '' THEN concat(' after reading ', tables) ELSE '' END) AS evidence
+      FROM linked
+      WHERE always_alert OR tables <> ''

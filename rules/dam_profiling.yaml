@@ -1,0 +1,76 @@
+# DAM rule 3: records looked up one at a time, over and over, from a sensitive table.
+catalog_name: '${catalog}'
+schema_name: '${dam_schema}'
+rule_name: dam_profiling
+description: The same person's record (NRIC/FIN) is looked up again and again in a sensitive table, which points to profiling
+  of an individual.
+objective: Extracts NRIC/FIN literals ([STFGM] + 7 digits + letter) from queries in the dbx_query_history datasource that read
+  a sensitive table, and fires when a user looks up the same identifier in the same table 5 or more times on one
+  local day. The identifier is masked in the signal.
+severity: High
+category: Behavioral
+fidelity: FIDELITY_HIGH
+mitre:
+- taxonomy: Enterprise
+  tactic: Collection
+  technique_id: T1213
+  technique: Data from Information Repositories
+deduplication: DEDUPLICATION_DEFAULT
+deduplication_time_window: 24h
+schedule:
+  cron_expression: 0 5 * * * ?
+  enabled: true
+output:
+  summary: Repeated lookups of one record in {object_name} by {user_name} ({agency})
+  event_time_column: time
+  default_context: false
+  context:
+    alert_type: '{alert_type}'
+    user_name: '{user_name}'
+    agency: '{agency}'
+    workspace_id: '{workspace_id}'
+    object_name: '{object_name}'
+    evidence: '{evidence}'
+timerange:
+  extend_lookback: 3h
+annotations:
+  dam.rule: profiling
+batch:
+  warehouse_id: '${warehouse_id}'
+  sql:
+    query: |
+      WITH sensitive_tables AS (
+        -- Tables labelled ${sensitive_tag_key} = ${sensitive_tag_value} (table tag or any column tag). Lakewatch cannot
+        -- ingest information_schema as a datasource, so the tags are read directly.
+        SELECT lower(concat_ws('.', catalog_name, schema_name, table_name)) AS table_full_name
+        FROM system.information_schema.table_tags
+        WHERE tag_name = '${sensitive_tag_key}' AND tag_value = '${sensitive_tag_value}'
+        UNION
+        SELECT lower(concat_ws('.', catalog_name, schema_name, table_name))
+        FROM system.information_schema.column_tags
+        WHERE tag_name = '${sensitive_tag_key}' AND tag_value = '${sensitive_tag_value}'
+      ),
+      lookups AS (
+        SELECT q.start_time AS time, q.executed_by AS user_name, q.workspace_id, a.agency,
+               date(from_utc_timestamp(q.start_time, a.timezone)) AS local_day,
+               s.table_full_name AS object_name, id.nric
+        FROM ${catalog}.${datasources_schema}.dbx_query_history q
+        JOIN ${catalog}.${enrichments_schema}.agencies a ON a.workspace_id = q.workspace_id
+        -- the statement names the table as catalog.schema.table or schema.table
+        JOIN sensitive_tables s ON contains(lower(q.statement_text), substring_index(s.table_full_name, '.', -2))
+        LATERAL VIEW explode(array_distinct(
+          regexp_extract_all(upper(q.statement_text), '\\b([STFGM][0-9]{7}[A-Z])\\b', 1))) id AS nric
+        WHERE q.start_time >= TIMERANGE_NOW() - INTERVAL 2 DAYS AND q.start_time < TIMERANGE_NOW()
+          AND q.executed_by LIKE '%@%'
+          AND q.execution_status = 'FINISHED'
+      ),
+      daily AS (
+        SELECT user_name, workspace_id, agency, object_name, nric, local_day,
+               min(time) AS first_lookup, max(time) AS last_lookup, count(*) AS lookups
+        FROM lookups GROUP BY ALL
+      )
+      -- Fires when the same NRIC/FIN is looked up 5 times in a sensitive table on one local day.
+      SELECT first_lookup AS time, 'PROFILING' AS alert_type, user_name, agency, workspace_id, object_name,
+             concat('at least 5 lookups of ', left(nric, 1), '****', right(nric, 4), ' on ', local_day) AS evidence
+      FROM daily
+      WHERE IN_TIMERANGE(last_lookup) AND lookups >= 5
