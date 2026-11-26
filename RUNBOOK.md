@@ -20,18 +20,22 @@ In the PoC, alerts landed **20–70 minutes** after the activity. So plan the de
 1. **Generate activity 2–3 hours before the meeting** (Part A), so the alerts are waiting in the queue.
 2. **In the meeting**, do one or two actions live (profiling and failed access are fastest), show the raw events
    arriving in Lakewatch **Query**, and prove the logic immediately with a dry run of the rule SQL
-   (`test_rule.py`). Check the queue again at the end of the meeting.
+   (notebook `03_test_rule`). Check the queue again at the end of the meeting.
 
 Deduplication (24 h) means repeating an identical action does not create a second alert. Each step below says
 what to vary.
 
 ## Prerequisites (once)
 
-```bash
-databricks auth login --profile <profile>   # same profile as terraform.tfvars
-python3 run_sql.py sql/02_poc_data.sql      # synthetic sensitive tables, if not loaded yet
-python3 -c "import yaml"                            # test_rule.py needs PyYAML
-```
+Everything below runs in the Databricks workspace; nothing is needed on your laptop.
+
+1. Add this repository as a **Git folder**: Workspace → **Create** → **Git folder**, paste the repo URL.
+2. Open `notebooks/01_setup_demo_data`, attach **serverless** compute, check the widgets (SQL warehouse,
+   catalog, schemas and tag must match `terraform.tfvars`), and **Run all**. This creates the synthetic
+   sensitive tables.
+
+The notebooks send their SQL to the SQL warehouse as you, so the activity lands in `system.query.history`
+exactly like queries typed in the SQL editor.
 
 Pre-flight, the day before:
 - **Detection rules** page: all 8 `dam_*` rules **Active**, latest run succeeded.
@@ -41,7 +45,8 @@ Pre-flight, the day before:
 
 ## Part A: before the meeting (T-3 h)
 
-Run each block in the **SQL editor** as yourself (or use the `demo_activity.py` equivalent shown).
+Run each block in the **SQL editor** as yourself, or use notebook `notebooks/02_demo_activity`: pick the
+**scenario** and **argument** widgets shown, then **Run all**.
 
 ### Rule 3 · Profiling (fires reliably)
 Look up the **same NRIC 5+ times in one day**. Use an NRIC you have not used today:
@@ -50,7 +55,7 @@ SELECT nric FROM lakewatch.dam_poc.citizen_profiles ORDER BY nric LIMIT 1 OFFSET
 SELECT full_name, address, 1 AS attempt FROM lakewatch.dam_poc.citizen_profiles WHERE nric = '<NRIC>';
 -- run 5 more times, changing the attempt number each time (avoids the result cache)
 ```
-Script: `python3 demo_activity.py profiling 3` (use 4, 5, … for later demos).
+Notebook: scenario `profiling`, argument `3` (use 4, 5, … for later demos).
 Expect: **"Repeated lookups of one record in lakewatch.dam_poc.citizen_profiles"**, NRIC masked as `S****123A`.
 
 ### Rule 4 · Failed access (fires reliably)
@@ -59,16 +64,14 @@ Two or more **denied or not-visible** reads in one clock hour:
 SELECT * FROM lakewatch.restricted_demo.payroll;          -- does not exist
 SELECT * FROM lakewatch.restricted_demo.citizen_master;   -- does not exist
 ```
-Script: `python3 demo_activity.py failed`. A new clock hour gives a new alert.
+Notebook: scenario `failed`. A new clock hour gives a new alert.
 Expect: **"Repeated denied data access"**, evidence quotes the first error.
 Talking point: Unity Catalog reports objects you can't see as `TABLE_OR_VIEW_NOT_FOUND`, so probing is caught too.
 
 ### Rule 5 · First-time access
 Two sensitive tables read **for the first time in 90 days** on one day. If you have already read the three demo
 tables, create two new tagged ones (use a new suffix each demo, e.g. the date):
-```bash
-python3 demo_activity.py first-time 1125
-```
+notebook scenario `first-time`, argument `1125`
 (creates and reads `lakewatch.dam_poc.demo_1125_a` / `_b`, tagged `sensitive_high`). Lineage is the slowest
 source: allow 2 h. Expect: **"First-time access to sensitive tables"**.
 Talking point: the agency only tagged the table; no rule change was needed to cover it.
@@ -84,7 +87,7 @@ Don't demo the "always fire" path (creating a Delta Share or external location) 
 
 ### Rule 1 · After hours
 Fires only for reads between **20:00 and 07:00 in the agency's timezone** (from `agencies` in `terraform.tfvars`).
-- **Recommended:** the evening before (after 20:00 local), run `python3 demo_activity.py sensitive-reads` or
+- **Recommended:** the evening before (after 20:00 local), run notebook scenario `sensitive-reads` or
   `SELECT count(*)` on the three tables. One alert per table and local hour.
 - **Live in daytime (optional):** temporarily set the agency's `timezone` in `terraform.tfvars` to one where it
   is currently night (e.g. `America/New_York` during Singapore office hours), `./tf apply`, read the tables, and
@@ -94,10 +97,8 @@ Fires only for reads between **20:00 and 07:00 in the agency's timezone** (from 
 ### Rule 2 · High volume
 Queries in one clock hour must reach **max(50, 5 × your own average per active hour over 30 days)**. If you
 built the setup with this user, your baseline is likely high, so check first:
-```bash
-python3 demo_activity.py baseline      # prints the count you need this hour
-python3 demo_activity.py burst 600     # the number printed plus a margin, all in one clock hour
-```
+- Notebook scenario `baseline`: prints the number of queries you need this hour.
+- Notebook scenario `burst`, argument `600`: the number printed plus a margin, all in one clock hour.
 Each query takes about a second, so a burst of several hundred takes about 10 minutes; start it in the first half
 of a clock hour. This is also the talking point: the baseline is per user,
 which is why a heavy user isn't flagged for normal work, while for a typical agency analyst 50 queries in an
@@ -126,12 +127,9 @@ For both, show the rule page and the SQL logic, and the dry run below.
    WHERE executed_by = current_user() ORDER BY start_time DESC LIMIT 20
    ```
    Query history usually shows up within 15–30 min; if it isn't there yet, use the rows from Part A.
-5. **Prove the logic instantly (2 min).** In a terminal:
-   ```bash
-   python3 test_rule.py rules/dam_profiling.yaml rules/dam_failed_access.yaml
-   python3 test_rule.py --window 24h rules/dam_data_export.yaml rules/dam_first_time_access.yaml
-   ```
-   This runs the deployed rule SQL now and prints the signals the next hourly run will raise. It runs as you, not
+5. **Prove the logic instantly (2 min).** Open notebook `notebooks/03_test_rule`, select `dam_profiling` and
+   `dam_failed_access` in the **rules** widget, **Run all**; then `dam_data_export` and `dam_first_time_access`
+   with **window** `24h`. This runs the deployed rule SQL now and shows the signals the next hourly run will raise. It runs as you, not
    the service principal.
 6. **Alert queue (4 min).** Lakewatch → **Alerts**, filter **Detection rule**:
    - Open the profiling alert → **Signals** tab → evidence (masked NRIC, table, agency).
@@ -160,6 +158,6 @@ For both, show the rule page and the SQL logic, and the dry run below.
 
 ## Afterwards
 
-- Drop demo tables: `python3 demo_activity.py cleanup 1125`.
+- Drop demo tables: notebook scenario `cleanup`, argument `1125`.
 - Revert any timezone change in `terraform.tfvars` and `./tf apply`.
 - Optionally set demo alerts' **Classification** to a test/benign value and close them, so the queue stays meaningful.

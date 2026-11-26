@@ -1,5 +1,5 @@
 -- Demo data: three sensitive tables with synthetic Singapore-style records, tagged as sensitive.
--- Run with: python3 run_sql.py sql/02_poc_data.sql   (${...} placeholders come from terraform.tfvars)
+-- Run with notebook notebooks/01_setup_demo_data, which fills the ${...} placeholders from its widgets.
 --
 -- Identifiers have the NRIC/FIN shape the profiling rule looks for ([ST] + 7 digits + letter), but the check
 -- letter is deliberately wrong (the valid one shifted by one), so no value can be a real person's NRIC.
