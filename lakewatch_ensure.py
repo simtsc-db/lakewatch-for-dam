@@ -10,6 +10,7 @@ import json
 import subprocess
 import sys
 import time
+from typing import List, Optional
 from urllib.parse import quote
 
 BASE = "/api/2.0/lakewatch"
@@ -18,12 +19,12 @@ BASE = "/api/2.0/lakewatch"
 TRANSIENT = ("temporarily unavailable", "503", "Please retry")
 
 
-def api(profile: str, method: str, path: str, body: dict | None = None) -> dict:
+def api(profile: str, method: str, path: str, body: Optional[dict] = None) -> dict:
     cmd = ["databricks", "-p", profile, "api", method, path]
     if body is not None:
         cmd += ["--json", json.dumps(body)]
     for attempt in range(5):
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         if res.returncode == 0:
             return json.loads(res.stdout or "{}")
         err = (res.stderr or res.stdout).strip()
@@ -32,7 +33,7 @@ def api(profile: str, method: str, path: str, body: dict | None = None) -> dict:
         time.sleep(5 * (attempt + 1))
 
 
-def list_all(profile: str, path: str, key: str) -> list[dict]:
+def list_all(profile: str, path: str, key: str) -> List[dict]:
     items, token = [], ""
     while True:
         sep = "&" if "?" in path else "?"
@@ -43,7 +44,7 @@ def list_all(profile: str, path: str, key: str) -> list[dict]:
             return items
 
 
-def sql(profile: str, warehouse_id: str, statement: str, parameters: list[dict]) -> None:
+def sql(profile: str, warehouse_id: str, statement: str, parameters: List[dict]) -> None:
     res = api(profile, "post", "/api/2.0/sql/statements",
               {"warehouse_id": warehouse_id, "statement": statement, "parameters": parameters,
                "wait_timeout": "50s"})

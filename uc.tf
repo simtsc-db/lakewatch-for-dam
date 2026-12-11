@@ -127,16 +127,20 @@ resource "databricks_grant" "sp_enrichments" {
   privileges = ["USE_SCHEMA", "SELECT"]
 }
 
-# The Content Library configuration_changes_* rules read system.access.audit directly.
+# Content Library rules (rules/content/*.yaml) read system.access.audit directly, so the run-as principal needs
+# SELECT on system.access. Only created when such rules exist: granting on system schemas needs an account admin.
+# The DAM rules don't need it; their source views run with the view owner's rights.
 resource "databricks_grant" "sp_system_access" {
+  count      = length(fileset("${path.module}/rules/content", "*.yaml")) > 0 ? 1 : 0
   schema     = "system.access"
   principal  = var.run_as_sp
   privileges = ["USE_SCHEMA", "SELECT"]
 }
 
-# Lakewatch folders: the schemas Lakewatch lists in its UI. Enrichments must be in one.
+# Lakewatch folders: the schemas Lakewatch lists in its UI. Datasources, rules and enrichments must be in one.
+# Registering a schema that is already a folder is a no-op.
 data "external" "folder" {
-  for_each = toset([databricks_schema.dam.name, databricks_schema.rules.name, databricks_schema.enrichments.name])
+  for_each = toset([databricks_schema.dam.name, databricks_schema.rules.name, databricks_schema.datasources.name, databricks_schema.enrichments.name])
   program  = ["python3", "${path.module}/lakewatch_ensure.py"]
   query = {
     kind    = "folder"
@@ -144,4 +148,6 @@ data "external" "folder" {
     catalog = var.catalog
     schema  = each.key
   }
+  # Read during apply, after the schemas exist (a fresh deploy has none at plan time).
+  depends_on = [databricks_schema.dam, databricks_schema.rules, databricks_schema.datasources, databricks_schema.enrichments]
 }

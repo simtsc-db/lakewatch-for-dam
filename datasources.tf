@@ -25,6 +25,7 @@ data "external" "parser" {
     spec        = local.parser_specs[each.key] # rendered YAML; a changed spec becomes a new parser version
     description = yamldecode(local.parser_specs[each.key]).description
   }
+  depends_on = [data.external.folder]
 }
 
 resource "databricks_lakewatch_datasource" "this" {
