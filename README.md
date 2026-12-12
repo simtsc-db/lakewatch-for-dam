@@ -55,7 +55,7 @@ Everything environment-specific lives in `terraform.tfvars` (gitignored); start 
 | `warehouse_id` | (required) | SQL warehouse for rules, views and the enrichment |
 | `run_as_sp` | (required) | Application ID of the service principal datasources and rules run as |
 | `agencies` | (required) | Monitored workspaces: `workspace_id`, `agency`, `timezone`, `admin_emails` |
-| `catalog` | `lakewatch` | Lakewatch catalog |
+| `catalog` | `lakewatch` | Lakewatch catalog (an existing Lakewatch environment) |
 | `schemas` | `dam`, `rules`, `datasources`, `enrichments` | Schema names inside the catalog |
 | `sensitive_tag` | `dam_classification` = `sensitive_high` | Tag that marks sensitive tables/columns |
 | `datasource_cron` | `0 */15 * * * ?` | Ingestion schedule |
@@ -92,9 +92,14 @@ Prerequisites:
 - Lakewatch enabled in the workspace, with its catalog (default `lakewatch`).
 - System schemas `system.access` and `system.query` enabled. System tables only cover workspaces in the
   metastore's region.
-- A service principal in the workspace. The deployer needs the **Service principal: User** role on it; give it
-  `USE CATALOG` on the Lakewatch catalog and `BROWSE` on the monitored catalogs so rules can see the tags.
-- Python 3 (Terraform runs `lakewatch_ensure.py` during `plan`).
+- A service principal in the workspace. The deployer needs the **Service principal: User** role on it
+  (Manager alone is not accepted as a run-as permission). Give the service principal:
+  - **Can use** on the SQL warehouse in `warehouse_id`,
+  - `USE CATALOG` on the Lakewatch catalog,
+  - `BROWSE` on the monitored catalogs, so rules can see the tags.
+- Python 3.6+ (Terraform runs `lakewatch_ensure.py` during `plan` and `apply`).
+- If you keep Content Library rules in `rules/content/`, Terraform also grants the service principal `SELECT` on
+  `system.access`, which needs an account admin. Without such rules the grant is skipped.
 
 ```bash
 cp terraform.tfvars.example terraform.tfvars   # and edit
